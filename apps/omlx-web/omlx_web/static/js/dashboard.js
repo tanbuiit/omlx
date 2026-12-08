@@ -658,6 +658,8 @@
             oqeReuseImatrixCache: true,
             oqeImatrixCachePath: '',
             oqeStrictImatrix: false,
+            oqSearchHelpers: [],
+            oqSearchHelperIds: [],
 
             // oQ Uploader state
             uploadHfUsername: '',
@@ -918,6 +920,12 @@
                         this.startStatsRefresh();
                     }
                 });
+
+                setInterval(() => {
+                    if (!document.hidden && !this.oqStarting && this.oqSearchHelpersShown()) {
+                        this.oqLoadSearchHelpers();
+                    }
+                }, 15000);
             },
 
             async handleMainTabChange(value) {
@@ -3388,7 +3396,9 @@
 
             prefillHelperTakeoverText(device) {
                 if (!device?.lending) return '';
-                return window.t('modal.model_settings.prefill_helper_takes_over')
+                return window.t(device.searching
+                    ? 'modal.model_settings.prefill_helper_waits_for_search'
+                    : 'modal.model_settings.prefill_helper_takes_over')
                     .replaceAll('{name}', device.name || '')
                     .replaceAll('{host}', device.lending.host || '?')
                     .replaceAll('{model}', device.lending.model || '?');
@@ -8637,6 +8647,7 @@
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
                     }
+                    if (this.oqPrecision === 'oqh') payload.search_helpers = this.oqSearchHelperIds;
                     const response = await fetch('/admin/api/oq/start', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -8806,6 +8817,24 @@
 
             oqApplyPrecisionSupport() {
                 if (this.oqPrecision === 'oqh' && !this.oqSelectedModelSupportsOqh()) this.oqPrecision = 'oqe';
+            },
+
+            oqSearchHelpersShown() {
+                return this.mainTab === 'models' && this.modelsTab === 'quantizer'
+                    && this.oqPrecision === 'oqh';
+            },
+
+            async oqLoadSearchHelpers() {
+                try {
+                    const response = await fetch('/admin/api/oq/search-helpers');
+                    if (!response.ok) return;
+                    const helpers = (await response.json()).helpers;
+                    this.oqSearchHelpers = helpers;
+                    this.oqSearchHelperIds = this.oqSearchHelperIds.filter(id =>
+                        helpers.some(h => h.node_id === id && h.available));
+                } catch (err) {
+                    console.error('Failed to load oQh search helpers:', err);
+                }
             },
 
             oqSelectedModelIsVLM() {
