@@ -1678,7 +1678,15 @@ class TestSingleModelMemoryPressure:
         enforcer._engine_pool._entries = {"big-model": entry}
         enforcer._engine_pool._find_lru_victim.return_value = None
 
-        with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            # Keep the emergency tier out of the way: two consecutive ticks
+            # above the dynamic ceiling would otherwise trip the over-ceiling
+            # poll counter; this test exercises the non-emergency path.
+            patch.object(
+                enforcer, "_get_abort_limit_bytes", return_value=20 * 1024**3
+            ),
+        ):
             mock_mx.get_active_memory.side_effect = _cycling(
                 [
                     11 * 1024**3,
@@ -1724,18 +1732,28 @@ class TestSingleModelMemoryPressure:
         enforcer._engine_pool._entries = {"big-model": entry}
         enforcer._engine_pool._find_lru_victim.return_value = None
 
-        with patch("omlx.process_memory_enforcer.mx") as mock_mx:
-            mock_mx.get_active_memory.side_effect = _cycling(
-                [usage_gb * 1024**3, usage_gb * 1024**3]
-            )
-            await enforcer._check_and_enforce()
-            if usage_gb * 1024**3 < 12 * 1024**3:
-                # Below the emergency margin the first hard tick defers
-                # enforcement for a bounded reclaim poll (SP-0077 fix (a));
-                # the requeue/abort decision runs on the second tick.
-                assert engine.abort_all_requests.await_count == 0
-                assert len(calls) == 0
+        limit_patch = patch.object(
+            enforcer, "_get_abort_limit_bytes", return_value=20 * 1024**3
+        )
+        if usage_gb < 13:
+            # Non-emergency params: keep the emergency tier out of the way so
+            # two consecutive over-ceiling ticks do not trip it.
+            limit_patch.start()
+        try:
+            with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+                mock_mx.get_active_memory.side_effect = _cycling(
+                    [usage_gb * 1024**3, usage_gb * 1024**3]
+                )
                 await enforcer._check_and_enforce()
+                if usage_gb < 13:
+                    # The first hard tick defers enforcement for a bounded
+                    # reclaim poll (SP-0077 fix (a)); the requeue/abort
+                    # decision runs on the second tick.
+                    assert engine.abort_all_requests.await_count == 0
+                    assert len(calls) == 0
+                    await enforcer._check_and_enforce()
+        finally:
+            limit_patch.stop()
 
         assert len(calls) == requeue_calls
         assert engine.abort_all_requests.await_count == aborts
@@ -1865,7 +1883,14 @@ class TestSingleModelMemoryPressure:
         }
         enforcer._engine_pool._find_lru_victim.return_value = None
 
-        with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            # Keep the emergency tier out of the way (see the single-model
+            # abort test): this test exercises the non-emergency LRU path.
+            patch.object(
+                enforcer, "_get_abort_limit_bytes", return_value=20 * 1024**3
+            ),
+        ):
             # Memory stays over limit throughout
             mock_mx.get_active_memory.return_value = 11 * 1024**3
             await enforcer._check_and_enforce()
@@ -2678,6 +2703,11 @@ class TestTwoWatermarkPressureLevels:
             return fn(*args, **kwargs)
 
         with (
+            patch.object(
+                enforcer,
+                "_get_abort_limit_bytes",
+                return_value=150 * 1024**3,
+            ),
             patch.object(
                 enforcer,
                 "_current_usage_bytes",
