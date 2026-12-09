@@ -533,8 +533,20 @@ def serve_command(args):
         import mlx.core as mx
 
         total_mem = mx.device_info().get("memory_size", 0)
-        if total_mem > 0:
-            mx.set_cache_limit(total_mem)
+        # Experimental (SP-0077 fix (g)): OMLX_MLX_CACHE_LIMIT_GB caps the
+        # MLX buffer pool so the allocator can auto-trim under pressure.
+        # Default keeps the full-device limit (issue #300 panic guard).
+        limit = 0
+        cache_limit_gb = os.environ.get("OMLX_MLX_CACHE_LIMIT_GB", "").strip()
+        if cache_limit_gb:
+            try:
+                limit = int(float(cache_limit_gb) * 1024**3)
+            except ValueError:
+                limit = 0
+        if limit <= 0 and total_mem > 0:
+            limit = total_mem
+        if limit > 0:
+            mx.set_cache_limit(limit)
 
         # Initialize server
         # Note: pinned_models and default_model are managed via admin page (model_settings.json)

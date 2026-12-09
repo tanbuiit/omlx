@@ -10310,8 +10310,23 @@ model and sampling defaults are managed via the admin page.
     import mlx.core as mx
 
     total_mem = mx.device_info().get("memory_size", 0)
-    if total_mem > 0:
-        mx.set_cache_limit(total_mem)
+    # Experimental (SP-0077 fix (g)): cap the MLX buffer pool so the
+    # allocator can auto-trim it under allocation pressure instead of
+    # pinning freed buffers until an explicit clear. Default stays the
+    # full-device limit: trimming can release buffers the GPU still
+    # references, which is exactly what issue #300's panic guard avoids.
+    # Opt in per-experiment only, via OMLX_MLX_CACHE_LIMIT_GB.
+    limit = 0
+    cache_limit_gb = os.environ.get("OMLX_MLX_CACHE_LIMIT_GB", "").strip()
+    if cache_limit_gb:
+        try:
+            limit = int(float(cache_limit_gb) * 1024**3)
+        except ValueError:
+            limit = 0
+    if limit <= 0 and total_mem > 0:
+        limit = total_mem
+    if limit > 0:
+        mx.set_cache_limit(limit)
 
     # Initialize server
     init_server(

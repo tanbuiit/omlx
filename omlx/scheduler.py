@@ -2910,6 +2910,12 @@ class Scheduler:
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
+        # request_id -> (bytes, monotonic ts): cached-prefix KV the route
+        # preflight admitted but that has not materialized on the GPU yet.
+        # Concurrent admissions price each other's pending materializations
+        # instead of all seeing the same pre-restore `current` (SP-0077 RC-1,
+        # fix (c)). Retired when the prefix restores or the request clears.
+        self._pending_prefix_restore_bytes: dict[str, tuple[int, float]] = {}
 
         # Mapping between our request IDs and BatchGenerator UIDs
         self.request_id_to_uid: dict[str, int] = {}
@@ -5395,6 +5401,31 @@ class Scheduler:
             return 0
         return int(monitor.estimate_resident_kv_bytes(cached_tokens))
 
+    # TTL for a pending prefix-restore reservation whose request never
+    # materialized (e.g. client disconnect without an abort callback).
+    # Aborted/completed requests retire it via bookkeeping immediately.
+    _PENDING_RESTORE_TTL_S = 300.0
+
+    def _pending_prefix_restore_sum(self, exclude_id: str | None = None) -> int:
+        """Bytes of admitted-but-not-materialized cached-prefix KV (fix (c))."""
+        now = time.monotonic()
+        total = 0
+        for rid, (bytes_, ts) in list(self._pending_prefix_restore_bytes.items()):
+            if now - ts > self._PENDING_RESTORE_TTL_S:
+                self._pending_prefix_restore_bytes.pop(rid, None)
+                continue
+            if rid != exclude_id:
+                total += bytes_
+        return total
+
+    def _register_pending_prefix_restore(self, request_id: str, bytes_: int) -> None:
+        if request_id and bytes_ > 0:
+            self._pending_prefix_restore_bytes[request_id] = (bytes_, time.monotonic())
+
+    def _clear_pending_prefix_restore(self, request_id: str | None) -> None:
+        if request_id is not None:
+            self._pending_prefix_restore_bytes.pop(request_id, None)
+
     def _releasable_hot_cache_credit(self, own_prefix_bytes: int) -> int:
         """Limit the hot cache gives back once a request is admitted.
 
@@ -6272,11 +6303,16 @@ class Scheduler:
         if drafter is not None:
             drafter.bind_uid(request_id, uid)
 
-    def _clear_request_admission_bookkeeping(self, request_id: str) -> None:
+    def _clear_request_admission_bookkeeping(
+        self, request_id: str, drafter_tokens: list[int] | None = None
+    ) -> None:
         _mtp_priming.release_request(getattr(self, "model", None), request_id)
         drafter = _block_drafter_for(getattr(self, "model", None))
         if drafter is not None:
-            drafter.release_request(request_id)
+            # Passing tokens keeps the drafter ring context for the
+            # re-admission's prefix-cache restore (memory-requeue path).
+            drafter.release_request(request_id, drafter_tokens)
+        self._clear_pending_prefix_restore(request_id)
         self._cache_freshness_waits.pop(request_id, None)
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
@@ -11678,6 +11714,9 @@ class Scheduler:
                 if block_table.num_tokens < minimum_prefix:
                     reconstructed = None
                 if reconstructed:
+                    # Fix (c): prefix KV is now resident and counts in
+                    # `current` — retire this request's pending reservation.
+                    self._clear_pending_prefix_restore(request.request_id)
                     restore_cache = getattr(self.model, "restore_cache", None)
                     if restore_cache is not None:
                         reconstructed = restore_cache(reconstructed)
@@ -13436,8 +13475,20 @@ class Scheduler:
 
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
+        # Fix (c): price cached-prefix KV that has not materialized on the
+        # GPU yet — this request's own restore (unless its cache is already
+        # resident) plus other admitted requests' pending restores.
+        pending_restore = self._pending_prefix_restore_sum(
+            exclude_id=request.request_id
+        )
+        own_restore = (
+            0
+            if getattr(request, "prompt_cache", None) is not None
+            else self._cached_prefix_bytes(cached_tokens)
+        )
+        estimated_total = est.estimated + pending_restore + own_restore
 
-        if est.estimated > hard_limit:
+        if estimated_total > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
             # ``_PrefillEvictionNeeded`` and the request is paused for
@@ -13454,14 +13505,14 @@ class Scheduler:
             )
 
             message = self._format_rejection_message(
-                estimated=est.estimated,
+                estimated=int(estimated_total),
                 current=current,
                 peak=peak,
                 hard_limit=hard_limit,
             )
             return _PreflightRejection(
                 message=message,
-                estimated_bytes=int(est.estimated),
+                estimated_bytes=int(estimated_total),
                 limit_bytes=int(hard_limit),
             )
         safety_rejection = self._preflight_safety_rejection(
@@ -13653,29 +13704,39 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
-        hot_cache_credit = self._releasable_hot_cache_credit(
-            self._cached_prefix_bytes(cached_tokens)
-        )
+        # Fix (c): a cached prefix restored from SSD materializes its KV at
+        # scheduling, not at admission. Price this request's own pending
+        # materialization plus every other request's pending materialization,
+        # so concurrent admissions no longer all see the same pre-restore
+        # `current` and collectively overshoot the watermark.
+        passed_request_id = request_id
+        own_restore = self._cached_prefix_bytes(cached_tokens)
+        pending_restore = self._pending_prefix_restore_sum()
+        hot_cache_credit = self._releasable_hot_cache_credit(own_restore)
         admission_limit = self._admission_limit_bytes()
-        if est.estimated - hot_cache_credit > admission_limit:
+        projected = est.estimated + pending_restore + own_restore - hot_cache_credit
+        if projected > admission_limit:
             message = self._format_rejection_message(
-                estimated=est.estimated,
+                estimated=int(projected),
                 current=current,
                 peak=est.kv_exact + est.transient,
                 hard_limit=admission_limit,
             )
 
             logger.warning(
-                "Preflight rejected (%d tokens, cached=%d, request_id=%s): %s",
+                "Preflight rejected (%d tokens, cached=%d, pending_restore=%.2fGB, "
+                "own_restore=%.2fGB, request_id=%s): %s",
                 num_prompt_tokens,
                 cached_tokens,
+                pending_restore / 1024**3,
+                own_restore / 1024**3,
                 request_id,
                 message,
             )
             raise PrefillMemoryExceededError(
                 message=message,
                 request_id=request_id,
-                estimated_bytes=int(est.estimated),
+                estimated_bytes=int(projected),
                 limit_bytes=int(admission_limit),
             )
 
@@ -13685,6 +13746,8 @@ class Scheduler:
             hot_cache_credit=hot_cache_credit,
         )
         if safety_rejection is None:
+            if passed_request_id:
+                self._register_pending_prefix_restore(passed_request_id, own_restore)
             return
 
         logger.warning(
@@ -16077,7 +16140,13 @@ class Scheduler:
             or request.specprefill_indices is not None
         ):
             return "specprefill"
-        if _block_drafter_for(self.model) is not None:
+        drafter = _block_drafter_for(self.model)
+        # DFlashDrafter survives a requeue: the detach path releases the
+        # request with its tokens so the ring context is kept, and the
+        # re-admission's prefix-cache restore rebuilds the drafter rows
+        # (prepare_request). Drafter kinds without a save/restore path
+        # stay blocked (SP-0077 fix (e)).
+        if drafter is not None and type(drafter).__name__ != "DFlashDrafter":
             return "block drafter"
         if request_id in self._prefill_states:
             return None
@@ -16293,7 +16362,18 @@ class Scheduler:
     def _detach_for_memory_requeue(self, request: "Request") -> None:
         """Release a request's live state but keep its stream and output."""
         request_id = request.request_id
-        self._clear_request_admission_bookkeeping(request_id)
+        if getattr(request, "vlm_extra_keys_for_cache", None):
+            self._clear_request_admission_bookkeeping(request_id)
+        else:
+            # Keep the DFlash ring context across the requeue: the folded
+            # prompt+output tokens match the re-admission's prefix-cache
+            # restore (prepare_request), so speculative decoding resumes
+            # instead of starting cold.
+            self._clear_request_admission_bookkeeping(
+                request_id,
+                drafter_tokens=list(request.prompt_token_ids)
+                + list(request.output_token_ids),
+            )
         self._prefill_states.pop(request_id, None)
         uid = self.request_id_to_uid.pop(request_id, None)
         if uid is not None:
