@@ -1686,6 +1686,10 @@ class TestSingleModelMemoryPressure:
                 ]
             )
             await enforcer._check_and_enforce()
+            # The first hard tick defers enforcement for a bounded reclaim
+            # poll instead of aborting in-flight work (SP-0077 fix (a)).
+            engine.abort_all_requests.assert_not_awaited()
+            await enforcer._check_and_enforce()
 
         engine.abort_all_requests.assert_awaited_once()
         enforcer._engine_pool._unload_engine.assert_not_awaited()
@@ -1725,6 +1729,13 @@ class TestSingleModelMemoryPressure:
                 [usage_gb * 1024**3, usage_gb * 1024**3]
             )
             await enforcer._check_and_enforce()
+            if usage_gb * 1024**3 < 12 * 1024**3:
+                # Below the emergency margin the first hard tick defers
+                # enforcement for a bounded reclaim poll (SP-0077 fix (a));
+                # the requeue/abort decision runs on the second tick.
+                assert engine.abort_all_requests.await_count == 0
+                assert len(calls) == 0
+                await enforcer._check_and_enforce()
 
         assert len(calls) == requeue_calls
         assert engine.abort_all_requests.await_count == aborts
@@ -1857,6 +1868,9 @@ class TestSingleModelMemoryPressure:
         with patch("omlx.process_memory_enforcer.mx") as mock_mx:
             # Memory stays over limit throughout
             mock_mx.get_active_memory.return_value = 11 * 1024**3
+            await enforcer._check_and_enforce()
+            # First hard tick defers for a bounded reclaim poll.
+            engine_b.abort_all_requests.assert_not_awaited()
             await enforcer._check_and_enforce()
 
         engine_b.abort_all_requests.assert_awaited_once()
@@ -2667,13 +2681,18 @@ class TestTwoWatermarkPressureLevels:
             patch.object(
                 enforcer,
                 "_current_usage_bytes",
-                side_effect=[98 * 1024**3, 80 * 1024**3],
+                # Raw footprint 116GB with 20GB hot cache = 96GB pressure
+                # (hard). Tick 1 defers; tick 2 shrinks the hot cache and
+                # recovers to ok at 98GB raw / 78GB pressure.
+                side_effect=[116 * 1024**3, 116 * 1024**3, 98 * 1024**3],
             ),
             patch(
                 "omlx.process_memory_enforcer.asyncio.to_thread",
                 side_effect=run_inline,
             ),
         ):
+            await enforcer._check_and_enforce()
+            assert enforcer._pressure_reclaim_grace_polls == 1
             await enforcer._check_and_enforce()
 
         assert to_thread_calls
@@ -2683,7 +2702,9 @@ class TestTwoWatermarkPressureLevels:
         )
         budget.shrink_to.assert_called_once()
         target_hot = budget.shrink_to.call_args.args[0]
-        assert target_hot == 12 * 1024**3
+        # The shrink targets the raw overage (116-90=26GB) against 20GB of
+        # hot cache, so the desired hot-cache total floors at 0.
+        assert target_hot == 0
         assert enforcer._pressure_level == "ok"
         mock_engine_pool._unload_engine.assert_not_awaited()
 
@@ -2887,6 +2908,9 @@ class TestTwoWatermarkPressureLevels:
         ):
             mock_mx.get_active_memory.return_value = 60 * 1024**3
             gpf.return_value = 99 * 1024**3  # hard
+            await enforcer_2wm._check_and_enforce()
+            # First hard tick defers for a bounded reclaim poll.
+            assert loading_entry.abort_loading is False
             await enforcer_2wm._check_and_enforce()
 
         assert loading_entry.abort_loading is True
@@ -3282,10 +3306,16 @@ class TestPressureReclaimGrace:
         shrink.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_destructive_enforcement_is_immediate_when_pool_below_floor(
+    async def test_first_hard_tick_defers_then_enforces_when_pool_below_floor(
         self, enforcer
     ):
-        """Nothing worth draining means no deferral."""
+        """A pool with nothing worth draining still gets one bounded poll.
+
+        The first hard tick defers enforcement even when the pool cannot
+        justify a clear (SP-0077 fix (a)): the reading may be transient
+        (full-width prefill indexer chunk, driver-unreleased lag). If the
+        second tick is still hard, enforcement proceeds as before.
+        """
         engine = self._busy_setup(enforcer)
         with (
             patch("omlx.process_memory_enforcer.mx") as mock_mx,
@@ -3296,9 +3326,12 @@ class TestPressureReclaimGrace:
             mock_mx.get_active_memory.return_value = 11 * 1024**3
             mock_mx.get_cache_memory.return_value = 1 * 1024**3
             await enforcer._check_and_enforce()
+            engine.abort_all_requests.assert_not_awaited()
+            shrink.assert_not_called()
+            assert enforcer._pressure_reclaim_grace_polls == 1
+            await enforcer._check_and_enforce()
         engine.abort_all_requests.assert_awaited_once()
         shrink.assert_called_once()
-        assert enforcer._pressure_reclaim_grace_polls == 0
 
     @pytest.mark.asyncio
     async def test_pool_below_floor_that_covers_the_overage_defers_abort(
@@ -3441,6 +3474,10 @@ class TestPressureReclaimGrace:
         ):
             mock_mx.get_active_memory.return_value = 11 * 1024**3
             mock_mx.get_cache_memory.return_value = 3 * 1024**3
+            await enforcer._check_and_enforce()
+            # First hard tick defers for a bounded reclaim poll.
+            shrink.assert_not_called()
+            engine.abort_all_requests.assert_not_awaited()
             await enforcer._check_and_enforce()
         shrink.assert_called_once()
         engine.abort_all_requests.assert_awaited_once()

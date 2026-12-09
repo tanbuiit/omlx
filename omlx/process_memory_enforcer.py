@@ -1834,7 +1834,7 @@ class ProcessMemoryEnforcer:
             < self._PRESSURE_RECLAIM_GRACE_POLLS_MAX
         ):
             requested = self._request_scheduler_cache_reclaim(
-                0, relieves=new_level == "hard" and current - pool < hard
+                0, relieves=new_level == "hard" and pressure_current - pool < hard
             )
             # Defer when a reclaim was requested, or on the first hard tick.
             # The first hard reading can be a transient spike (a full-width
@@ -1879,9 +1879,13 @@ class ProcessMemoryEnforcer:
             if freed_hot > 0:
                 current = self._current_usage_bytes()
                 emergency = self._is_emergency_pressure(current, emergency_limit)
-                if current < soft:
+                # Recover with the same reclaimable-adjusted metric the
+                # level classification above uses.
+                hot_after = await asyncio.to_thread(self._hot_cache_used_bytes)
+                pressure_current = max(0, current - hot_after)
+                if pressure_current < soft:
                     recovered_level = "ok"
-                elif current < hard:
+                elif pressure_current < hard:
                     recovered_level = "soft"
                 else:
                     recovered_level = "hard"
