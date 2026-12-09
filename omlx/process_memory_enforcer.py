@@ -1785,9 +1785,22 @@ class ProcessMemoryEnforcer:
         emergency_limit = abort_limit if abort_limit > 0 else ceiling
         emergency = self._is_emergency_pressure(current, emergency_limit)
 
-        if current < soft:
+        # Pressure classification excludes the reclaimable hot-cache CPU bytes,
+        # matching the scheduler's usage view. The raw process footprint counts
+        # those bytes toward a Metal-pressure abort even though (a) they are CPU
+        # memory, not Metal, (b) the enforcer shrinks the hot cache under soft
+        # pressure, and (c) the scheduler's own watermarks never see them.
+        # Emergency pressure above still uses the raw footprint, so jetsam
+        # protection is unchanged.
+        if current >= soft:
+            hot_cache_bytes = await asyncio.to_thread(self._hot_cache_used_bytes)
+            pressure_current = max(0, current - hot_cache_bytes)
+        else:
+            pressure_current = current
+
+        if pressure_current < soft:
             new_level = "ok"
-        elif current < hard:
+        elif pressure_current < hard:
             new_level = "soft"
         else:
             new_level = "hard"
@@ -1803,7 +1816,8 @@ class ProcessMemoryEnforcer:
             self._propagate_memory_limit()
             logger.info(
                 f"Memory pressure level: {prev_level} -> {new_level} "
-                f"(current={_format_gb(current)}, "
+                f"(pressure={_format_gb(pressure_current)}, "
+                f"raw={_format_gb(current)}, "
                 f"soft={_format_gb(soft)}, hard={_format_gb(hard)}, "
                 f"ceiling={_format_gb(ceiling)})"
             )
@@ -1822,11 +1836,22 @@ class ProcessMemoryEnforcer:
             requested = self._request_scheduler_cache_reclaim(
                 0, relieves=new_level == "hard" and current - pool < hard
             )
-            if requested:
+            # Defer when a reclaim was requested, or on the first hard tick.
+            # The first hard reading can be a transient spike (a full-width
+            # prefill indexer transient, or driver-unreleased lag from a
+            # just-finished step) that a step-boundary clear and one re-measure
+            # resolve; aborting on the same tick kills work that would have
+            # fit. Emergency pressure above the true ceiling never defers, so
+            # jetsam protection is unchanged, and the defer is bounded by the
+            # grace-poll budget, so genuine hard pressure aborts on poll 2.
+            first_hard_tick = (
+                new_level == "hard" and self._pressure_reclaim_grace_polls == 0
+            )
+            if requested or first_hard_tick:
                 self._pressure_reclaim_grace_polls += 1
                 logger.info(
-                    "%s memory pressure: deferring enforcement (poll %d/%d) "
-                    "while pooled Metal buffers drain on %d scheduler(s)",
+                    "%s memory pressure: deferring enforcement (poll %d/%d, "
+                    "reclaim requested on %d scheduler(s))",
                     new_level.capitalize(),
                     self._pressure_reclaim_grace_polls,
                     self._PRESSURE_RECLAIM_GRACE_POLLS_MAX,

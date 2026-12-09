@@ -5532,6 +5532,16 @@ class Scheduler:
         base_cap, cap, margin = self._prefill_abort_description()
         if cap <= 0:
             return n_tokens
+        # Keep the chunk cap at or below the prefill peak target. The abort cap
+        # alone can exceed the enforcer's hard watermark, so a "legal" chunk
+        # could still run into the band where the enforcer aborts in-flight
+        # work. The peak target is the same line the capacity reserve holds
+        # chunks under, and it stays below the admission watermark, so chunks
+        # sized against it cannot drift into the abort band. No effect while
+        # usage is well below the target (the common case).
+        peak_target = self._prefill_peak_target()
+        if 0 < peak_target < cap:
+            cap = peak_target
         # Try the full chunk first in speed mode; allow shrinking after reclaim.
         if self._prefill_speed_priority:
             min_chunk = n_tokens
